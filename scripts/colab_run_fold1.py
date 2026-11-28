@@ -207,14 +207,64 @@ def prepare_data(root: Path) -> None:
                 f"found {dedup_summary.get(key)}."
             )
 
+    split_path = split_dir / "breakhis_binary_5fold.csv"
     run([
         sys.executable, "scripts/create_splits.py",
         "--manifest", str(dedup_dir / "breakhis_binary_deduplicated.csv"),
-        "--output", str(split_dir / "breakhis_binary_5fold.csv"),
+        "--output", str(split_path),
         "--n-splits", "5",
         "--seed", "42",
     ])
-    print("\nDataset audit, pixel deduplication, and five-fold generation passed.")
+
+    # Report and enforce balance at the patient level. A patient with 200
+    # images must count once, just like a patient with 40 images.
+    import csv
+
+    with split_path.open("r", newline="", encoding="utf-8-sig") as handle:
+        split_rows = list(csv.DictReader(handle))
+    all_test_patients = set()
+    class_fold_counts = {0: [], 1: []}
+    print("\nPatient-level outer-fold distribution:")
+    for fold in range(1, 6):
+        fold_test = [
+            row for row in split_rows
+            if row["fold"] == str(fold) and row["split"] == "test"
+        ]
+        patient_labels = {}
+        for row in fold_test:
+            patient = row["patient_id"]
+            label = int(row["label"])
+            previous = patient_labels.setdefault(patient, label)
+            if previous != label:
+                raise RuntimeError(f"Conflicting labels for patient {patient}.")
+        overlap = all_test_patients.intersection(patient_labels)
+        if overlap:
+            raise RuntimeError(f"Patients repeated across test folds: {sorted(overlap)}")
+        all_test_patients.update(patient_labels)
+        counts = {
+            label: sum(value == label for value in patient_labels.values())
+            for label in (0, 1)
+        }
+        for label in (0, 1):
+            class_fold_counts[label].append(counts[label])
+        print(
+            f"  Fold {fold}: {len(fold_test)} images, "
+            f"{len(patient_labels)} patients, "
+            f"{counts[0]} benign / {counts[1]} malignant patients"
+        )
+
+    if len(all_test_patients) != 81:
+        raise RuntimeError(
+            f"Expected 81 unique test patients across five folds; "
+            f"found {len(all_test_patients)}."
+        )
+    for label, counts in class_fold_counts.items():
+        if max(counts) - min(counts) > 1:
+            raise RuntimeError(
+                f"Patient-level class balance failed for label {label}: {counts}"
+            )
+
+    print("\nDataset audit, pixel deduplication, and patient-stratified five-fold generation passed.")
 
 
 def run_tests() -> None:
@@ -228,16 +278,45 @@ def train_fold_one(root: Path) -> Path:
     )
     results_path = run_dir / "results.json"
     checkpoint_path = run_dir / "best_model.pt"
+    required_artifacts = [
+        checkpoint_path,
+        results_path,
+        run_dir / "inner_split_manifest.csv",
+        run_dir / "validation_image_predictions.csv",
+        run_dir / "validation_patient_predictions.csv",
+        run_dir / "test_image_predictions.csv",
+        run_dir / "test_patient_predictions.csv",
+        run_dir / "history.csv",
+    ]
 
-    # Recover an already completed run rather than spending GPU time training
-    # it again when only the final audit/package step had failed.
-    if results_path.is_file() and checkpoint_path.is_file():
+    # Never reuse the earlier pilot checkpoint: it was trained on the old
+    # image-stratified folds and has no patient-level split manifest.
+    reuse_existing = False
+    if all(path.is_file() for path in required_artifacts):
+        existing_results = json.loads(results_path.read_text(encoding="utf-8"))
+        reuse_existing = (
+            existing_results.get("split_protocol")
+            == "stratified_patient_level_outer_and_inner"
+            and existing_results.get("fold") == 1
+            and existing_results.get("sampling_strategy") == "patient_class_balanced"
+            and existing_results.get("seed") == 42
+            and existing_results.get("is_smoke_test") is False
+        )
+
+    if reuse_existing:
         print(
-            "\nFound an existing Fold 1 checkpoint and results file. "
-            "Validating and reusing them; training will not be repeated.",
+            "\nFound a completed run using patient-level outer and inner splits. "
+            "Checking exact split membership before reuse.",
             flush=True,
         )
     else:
+        if run_dir.exists():
+            print(
+                "\nRemoving stale/incomplete Fold 1 outputs. "
+                "The old pilot must not be reused with the revised folds.",
+                flush=True,
+            )
+            shutil.rmtree(run_dir)
         run([
             sys.executable, "scripts/train_resnet18.py",
             "--root", str(root),
@@ -255,12 +334,13 @@ def train_fold_one(root: Path) -> Path:
             "--output", str(OUTPUTS / "experiments"),
         ])
 
-    if not results_path.is_file():
-        raise RuntimeError(f"Training did not create {results_path}")
-    if not checkpoint_path.is_file():
-        raise RuntimeError(f"Training checkpoint is missing: {checkpoint_path}")
+    missing = [str(path) for path in required_artifacts if not path.is_file()]
+    if missing:
+        raise RuntimeError("Experiment artifacts are missing: " + ", ".join(missing))
 
     results = json.loads(results_path.read_text(encoding="utf-8"))
+    if results.get("split_protocol") != "stratified_patient_level_outer_and_inner":
+        raise RuntimeError("Experiment does not use the revised patient-level split protocol.")
     if results.get("is_smoke_test") is not False:
         raise RuntimeError("Unexpected smoke-test results; refusing to package.")
     if results.get("image_level_test_metrics") is None:
@@ -268,38 +348,101 @@ def train_fold_one(root: Path) -> Path:
     if results.get("patient_level_test_metrics") is None:
         raise RuntimeError("Full outer-test patient metrics are missing.")
 
-    # Derive coverage from the exact split CSV generated in this runtime.
-    # Do not hard-code image counts: StratifiedGroupKFold allocations can
-    # differ across scikit-learn releases.
     import csv
+    from medadapt.datasets.fold_data import (
+        load_outer_fold_rows,
+        split_training_validation,
+    )
 
     split_path = OUTPUTS / "splits" / "breakhis_binary_5fold.csv"
-    with split_path.open("r", newline="", encoding="utf-8-sig") as handle:
-        split_rows = list(csv.DictReader(handle))
-    expected_test_rows = [
-        row for row in split_rows
-        if row["fold"] == "1" and row["split"] == "test"
-    ]
-    expected_test_images = len(expected_test_rows)
-    expected_test_patients = len({
-        row["patient_id"] for row in expected_test_rows
-    })
-    expected_test_classes = {
-        str(label): sum(row["label"] == str(label) for row in expected_test_rows)
-        for label in (0, 1)
+    outer_train, expected_test_rows = load_outer_fold_rows(split_path, 1)
+    expected_train_rows, expected_validation_rows = split_training_validation(
+        outer_train, n_splits=5, validation_fold=0, random_state=42
+    )
+
+    expected_membership = {}
+    for split_name, rows in (
+        ("train", expected_train_rows),
+        ("validation", expected_validation_rows),
+        ("test", expected_test_rows),
+    ):
+        for row in rows:
+            expected_membership[str(row["image_path"])] = (
+                str(row["patient_id"]), int(row["label"]), split_name
+            )
+
+    with (run_dir / "inner_split_manifest.csv").open(
+        "r", newline="", encoding="utf-8-sig"
+    ) as handle:
+        saved_membership_rows = list(csv.DictReader(handle))
+    saved_membership = {
+        str(row["image_path"]): (
+            str(row["patient_id"]), int(row["label"]), str(row["split"])
+        )
+        for row in saved_membership_rows
     }
+    if saved_membership != expected_membership:
+        raise RuntimeError(
+            "Saved train/validation/test membership does not match the "
+            "current patient-stratified folds. Do not reuse this run."
+        )
+
+    expected_test_paths = set(row["image_path"] for row in expected_test_rows)
+    with (run_dir / "test_image_predictions.csv").open(
+        "r", newline="", encoding="utf-8-sig"
+    ) as handle:
+        test_image_predictions = list(csv.DictReader(handle))
+    saved_test_paths = [row["image_path"] for row in test_image_predictions]
+    if len(saved_test_paths) != len(set(saved_test_paths)):
+        raise RuntimeError("Duplicate image paths in saved test predictions.")
+    if set(saved_test_paths) != expected_test_paths:
+        raise RuntimeError(
+            "Saved test prediction paths do not exactly match the current Fold 1 test set."
+        )
+    for prediction in test_image_predictions:
+        expected = expected_membership[prediction["image_path"]]
+        if (
+            prediction["patient_id"] != expected[0]
+            or int(prediction["label"]) != expected[1]
+            or expected[2] != "test"
+        ):
+            raise RuntimeError(
+                f"Saved test prediction metadata mismatch: {prediction['image_path']}"
+            )
+
+    expected_test_patients = {
+        str(row["patient_id"]): int(row["label"]) for row in expected_test_rows
+    }
+    with (run_dir / "test_patient_predictions.csv").open(
+        "r", newline="", encoding="utf-8-sig"
+    ) as handle:
+        test_patient_predictions = list(csv.DictReader(handle))
+    saved_patient_labels = {
+        str(row["patient_id"]): int(row["label"])
+        for row in test_patient_predictions
+    }
+    if saved_patient_labels != expected_test_patients:
+        raise RuntimeError(
+            "Saved patient predictions do not exactly match the current Fold 1 test patients."
+        )
 
     image_metrics = results["image_level_test_metrics"]
     patient_metrics = results["patient_level_test_metrics"]
+    expected_test_images = len(expected_test_rows)
+    expected_test_patient_count = len(expected_test_patients)
+    expected_test_classes = {
+        str(label): sum(int(row["label"]) == label for row in expected_test_rows)
+        for label in (0, 1)
+    }
     if image_metrics.get("n_samples") != expected_test_images:
         raise RuntimeError(
             "Test image coverage does not match the current Fold 1 split: "
             f"expected {expected_test_images}, found {image_metrics.get('n_samples')}."
         )
-    if patient_metrics.get("n_samples") != expected_test_patients:
+    if patient_metrics.get("n_samples") != expected_test_patient_count:
         raise RuntimeError(
             "Test patient coverage does not match the current Fold 1 split: "
-            f"expected {expected_test_patients}, found {patient_metrics.get('n_samples')}."
+            f"expected {expected_test_patient_count}, found {patient_metrics.get('n_samples')}."
         )
     if image_metrics.get("n_benign") != expected_test_classes["0"]:
         raise RuntimeError("Benign image count does not match the Fold 1 split.")
@@ -307,9 +450,9 @@ def train_fold_one(root: Path) -> Path:
         raise RuntimeError("Malignant image count does not match the Fold 1 split.")
 
     print(
-        "Validated full Fold 1 test coverage:",
-        f"{expected_test_images} images, {expected_test_patients} patients,",
-        f"class counts={expected_test_classes}",
+        "Validated exact patient-level Fold 1 coverage:",
+        f"{expected_test_images} images, {expected_test_patient_count} patients,",
+        f"patient counts={results['inner_split']['test']}",
         flush=True,
     )
     return run_dir
