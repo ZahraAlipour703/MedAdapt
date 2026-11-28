@@ -233,7 +233,7 @@ def train_fold_one(root: Path) -> Path:
     # it again when only the final audit/package step had failed.
     if results_path.is_file() and checkpoint_path.is_file():
         print(
-            "\\nFound an existing Fold 1 checkpoint and results file. "
+            "\nFound an existing Fold 1 checkpoint and results file. "
             "Validating and reusing them; training will not be repeated.",
             flush=True,
         )
