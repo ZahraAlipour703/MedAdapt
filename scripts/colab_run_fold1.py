@@ -222,30 +222,43 @@ def run_tests() -> None:
 
 
 def train_fold_one(root: Path) -> Path:
-    run([
-        sys.executable, "scripts/train_resnet18.py",
-        "--root", str(root),
-        "--fold-csv", str(OUTPUTS / "splits" / "breakhis_binary_5fold.csv"),
-        "--fold", "1",
-        "--sampling", "patient_class_balanced",
-        "--epochs", "20",
-        "--batch-size", "32",
-        "--patience", "5",
-        "--num-workers", "2",
-        "--seed", "42",
-        "--image-size", "224",
-        "--device", "cuda",
-        "--pretrained",
-        "--output", str(OUTPUTS / "experiments"),
-    ])
-
     run_dir = (
         OUTPUTS / "experiments"
         / "resnet18_fold1_patient_class_balanced_seed42"
     )
     results_path = run_dir / "results.json"
+    checkpoint_path = run_dir / "best_model.pt"
+
+    # Recover an already completed run rather than spending GPU time training
+    # it again when only the final audit/package step had failed.
+    if results_path.is_file() and checkpoint_path.is_file():
+        print(
+            "\\nFound an existing Fold 1 checkpoint and results file. "
+            "Validating and reusing them; training will not be repeated.",
+            flush=True,
+        )
+    else:
+        run([
+            sys.executable, "scripts/train_resnet18.py",
+            "--root", str(root),
+            "--fold-csv", str(OUTPUTS / "splits" / "breakhis_binary_5fold.csv"),
+            "--fold", "1",
+            "--sampling", "patient_class_balanced",
+            "--epochs", "20",
+            "--batch-size", "32",
+            "--patience", "5",
+            "--num-workers", "2",
+            "--seed", "42",
+            "--image-size", "224",
+            "--device", "cuda",
+            "--pretrained",
+            "--output", str(OUTPUTS / "experiments"),
+        ])
+
     if not results_path.is_file():
         raise RuntimeError(f"Training did not create {results_path}")
+    if not checkpoint_path.is_file():
+        raise RuntimeError(f"Training checkpoint is missing: {checkpoint_path}")
 
     results = json.loads(results_path.read_text(encoding="utf-8"))
     if results.get("is_smoke_test") is not False:
@@ -255,13 +268,50 @@ def train_fold_one(root: Path) -> Path:
     if results.get("patient_level_test_metrics") is None:
         raise RuntimeError("Full outer-test patient metrics are missing.")
 
+    # Derive coverage from the exact split CSV generated in this runtime.
+    # Do not hard-code image counts: StratifiedGroupKFold allocations can
+    # differ across scikit-learn releases.
+    import csv
+
+    split_path = OUTPUTS / "splits" / "breakhis_binary_5fold.csv"
+    with split_path.open("r", newline="", encoding="utf-8-sig") as handle:
+        split_rows = list(csv.DictReader(handle))
+    expected_test_rows = [
+        row for row in split_rows
+        if row["fold"] == "1" and row["split"] == "test"
+    ]
+    expected_test_images = len(expected_test_rows)
+    expected_test_patients = len({
+        row["patient_id"] for row in expected_test_rows
+    })
+    expected_test_classes = {
+        str(label): sum(row["label"] == str(label) for row in expected_test_rows)
+        for label in (0, 1)
+    }
+
     image_metrics = results["image_level_test_metrics"]
     patient_metrics = results["patient_level_test_metrics"]
-    if image_metrics.get("n_samples") != 1536 or patient_metrics.get("n_samples") != 15:
+    if image_metrics.get("n_samples") != expected_test_images:
         raise RuntimeError(
-            "Expected complete Fold 1 test coverage (1,536 images, 15 patients); "
-            "refusing to treat partial results as reportable."
+            "Test image coverage does not match the current Fold 1 split: "
+            f"expected {expected_test_images}, found {image_metrics.get('n_samples')}."
         )
+    if patient_metrics.get("n_samples") != expected_test_patients:
+        raise RuntimeError(
+            "Test patient coverage does not match the current Fold 1 split: "
+            f"expected {expected_test_patients}, found {patient_metrics.get('n_samples')}."
+        )
+    if image_metrics.get("n_benign") != expected_test_classes["0"]:
+        raise RuntimeError("Benign image count does not match the Fold 1 split.")
+    if image_metrics.get("n_malignant") != expected_test_classes["1"]:
+        raise RuntimeError("Malignant image count does not match the Fold 1 split.")
+
+    print(
+        "Validated full Fold 1 test coverage:",
+        f"{expected_test_images} images, {expected_test_patients} patients,",
+        f"class counts={expected_test_classes}",
+        flush=True,
+    )
     return run_dir
 
 
