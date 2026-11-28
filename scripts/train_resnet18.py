@@ -1,4 +1,4 @@
-"""Train/evaluate ResNet-18 on one patient-grouped BreakHis outer fold."""
+"""Train/evaluate ResNet-18 on one patient-stratified BreakHis outer fold."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import platform
 import time
 from pathlib import Path
 
+import sklearn
 import torch
 from torch import nn
 
@@ -29,6 +30,25 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def summarize_partition(rows: list[dict]) -> dict[str, int]:
+    """Summarize image and unique-patient class counts for a split."""
+    patient_labels: dict[str, int] = {}
+    for row in rows:
+        patient = str(row["patient_id"])
+        label = int(row["label"])
+        previous = patient_labels.setdefault(patient, label)
+        if previous != label:
+            raise ValueError(f"Patient {patient!r} has conflicting labels.")
+    return {
+        "images": len(rows),
+        "patients": len(patient_labels),
+        "benign_images": sum(int(row["label"]) == 0 for row in rows),
+        "malignant_images": sum(int(row["label"]) == 1 for row in rows),
+        "benign_patients": sum(label == 0 for label in patient_labels.values()),
+        "malignant_patients": sum(label == 1 for label in patient_labels.values()),
+    }
 
 
 def main() -> None:
@@ -92,9 +112,25 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     best_path = run_dir / "best_model.pt"
 
+    # Preserve the exact patient-disjoint inner train/validation/outer-test
+    # membership for audit and later reproduction.
+    split_manifest = []
+    for split_name in ("train", "validation", "test"):
+        for row in loaders["records"][split_name]:
+            split_manifest.append({
+                "image_path": str(row["image_path"]),
+                "patient_id": str(row["patient_id"]),
+                "label": int(row["label"]),
+                "split": split_name,
+            })
+    write_csv(run_dir / "inner_split_manifest.csv", split_manifest)
+
     history = []
     best_score = float("inf")
     best_epoch = 0
+    best_validation_image_predictions = None
+    best_validation_patient_predictions = None
+    best_validation_patient_metrics = None
     stale_epochs = 0
     started = time.perf_counter()
 
@@ -127,6 +163,9 @@ def main() -> None:
         if score < best_score:
             best_score = score
             best_epoch = epoch
+            best_validation_image_predictions = val_predictions
+            best_validation_patient_predictions = val_patient
+            best_validation_patient_metrics = val_metrics
             stale_epochs = 0
             torch.save({
                 "model_state_dict": model.state_dict(),
@@ -165,18 +204,34 @@ def main() -> None:
         patient_metrics = binary_classification_metrics(patient_predictions)
         write_csv(run_dir / "test_image_predictions.csv", image_predictions)
         write_csv(run_dir / "test_patient_predictions.csv", patient_predictions)
+        write_csv(
+            run_dir / "validation_image_predictions.csv",
+            best_validation_image_predictions,
+        )
+        write_csv(
+            run_dir / "validation_patient_predictions.csv",
+            best_validation_patient_predictions,
+        )
 
     write_csv(run_dir / "history.csv", history)
+    partition_summaries = {
+        name: summarize_partition(rows)
+        for name, rows in loaders["records"].items()
+    }
     results = {
         "is_smoke_test": smoke_test,
         "experiment": "resnet18_transfer_learning",
+        "split_protocol": "stratified_patient_level_outer_and_inner",
         "fold": args.fold,
         "sampling_strategy": args.sampling,
         "seed": args.seed,
+        "scikit_learn_version": sklearn.__version__,
+        "inner_split": partition_summaries,
         "device": str(device),
         "pretrained_imagenet": args.pretrained,
         "best_epoch": best_epoch,
         "best_validation_patient_log_loss": best_score,
+        "best_validation_patient_metrics": best_validation_patient_metrics,
         "epochs_completed": len(history),
         "training_and_validation_seconds": elapsed,
         "test_inference_seconds": inference_seconds,

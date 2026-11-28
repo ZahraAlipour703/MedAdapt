@@ -62,8 +62,16 @@ class FoldDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "both classes"):
             patient_class_balanced_weights(rows)
 
-    def test_inner_split_is_patient_disjoint_and_complete(self):
+    def test_inner_split_is_patient_stratified_disjoint_and_complete(self):
         rows = make_rows()
+        # Image count must not influence the number of patients assigned to
+        # validation for either class.
+        rows.extend({
+            "image_path": f"0-0/extra-{index}.png",
+            "label": "0",
+            "patient_id": "0-0",
+        } for index in range(50))
+
         train, validation = split_training_validation(
             rows, n_splits=5, validation_fold=0, random_state=17
         )
@@ -78,6 +86,15 @@ class FoldDataTests(unittest.TestCase):
         )
         self.assertEqual({int(row["label"]) for row in train}, {0, 1})
         self.assertEqual({int(row["label"]) for row in validation}, {0, 1})
+
+        validation_patient_labels = {
+            row["patient_id"]: int(row["label"]) for row in validation
+        }
+        validation_class_counts = {
+            label: sum(value == label for value in validation_patient_labels.values())
+            for label in (0, 1)
+        }
+        self.assertEqual(validation_class_counts, {0: 2, 1: 2})
 
     def test_inner_split_is_reproducible(self):
         rows = make_rows()

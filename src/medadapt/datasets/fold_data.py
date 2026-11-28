@@ -5,7 +5,7 @@ import csv
 from pathlib import Path
 from typing import Any, Iterable
 
-from sklearn.model_selection import StratifiedGroupKFold
+from .splits import stratified_patient_partitions
 
 
 def _validate_records(records: list[dict[str, Any]], context: str) -> None:
@@ -122,30 +122,17 @@ def split_training_validation(
         label = int(row["label"])
         patient_labels.setdefault(patient, label)
 
-    class_patient_counts = {
-        label: sum(value == label for value in patient_labels.values())
-        for label in (0, 1)
-    }
-    if min(class_patient_counts.values()) < n_splits:
-        raise ValueError(
-            f"Not enough patients per class for {n_splits} inner folds: "
-            f"{class_patient_counts}."
-        )
-
-    labels = [int(row["label"]) for row in records]
-    groups = [str(row["patient_id"]) for row in records]
-    splitter = StratifiedGroupKFold(
-        n_splits=n_splits,
-        shuffle=True,
-        random_state=random_state,
+    partitions = stratified_patient_partitions(
+        patient_labels, n_splits=n_splits, random_state=random_state
     )
-    partitions = list(
-        splitter.split(X=[0] * len(records), y=labels, groups=groups)
-    )
-    train_indices, validation_indices = partitions[validation_fold]
+    train_patients, validation_patients = partitions[validation_fold]
 
-    inner_train = [records[int(index)] for index in train_indices]
-    validation = [records[int(index)] for index in validation_indices]
+    inner_train = [
+        row for row in records if str(row["patient_id"]) in train_patients
+    ]
+    validation = [
+        row for row in records if str(row["patient_id"]) in validation_patients
+    ]
 
     _validate_records(inner_train, "inner training partition")
     _validate_records(validation, "inner validation partition")
